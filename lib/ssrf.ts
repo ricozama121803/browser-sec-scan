@@ -1,7 +1,7 @@
 import { promises as dns } from 'dns';
 import { isIPv4, isIPv6 } from 'net';
 
-const ALLOWED_PORTS = new Set([80, 443]);
+const ALLOWED_PORTS = new Set([80, 443, 81, 8080, 8443, 8000, 8008, 8888, 3000, 4000, 5000, 9000]);
 
 export class SSRFError extends Error {
   constructor(message: string) {
@@ -70,7 +70,7 @@ export async function validateUrlForScan(rawUrl: string): Promise<{
     : parsed.protocol === 'https:' ? 443 : 80;
 
   if (!ALLOWED_PORTS.has(port)) {
-    throw new SSRFError(`Port ${port} is not allowed. Only ports 80 and 443 are permitted.`);
+    throw new SSRFError(`Port ${port} is not allowed. Permitted ports: 80, 443, 81, 8080, 8443, 8000, 8008, 8888, 3000, 4000, 5000, 9000.`);
   }
 
   const hostname = parsed.hostname;

@@ -22,26 +22,21 @@ const SECURITY_HEADERS = [
   'permissions-policy',
 ];
 
-function checkPageHeaders(page: CrawledPage, baselineHeaders: Set<string>): CrawlFinding[] {
-  const findings: CrawlFinding[] = [];
-  const h = page.headers;
-
-  for (const header of SECURITY_HEADERS) {
-    if (baselineHeaders.has(header) && !h[header]) {
-      findings.push({
-        url: page.url,
-        severity: header === 'content-security-policy' || header === 'strict-transport-security' ? 'high' : 'medium',
-        category: 'Security Headers',
-        title: `Missing ${header} on inner page`,
-        description: `The homepage sets "${header}" but this route does not. Security headers must be consistent across all routes.`,
-        evidence: `${header} is absent on ${page.url}`,
-        remediation: `Configure your server/framework to apply security headers globally, not just on the root route.`,
-        owasp: 'A05:2021 - Security Misconfiguration',
-      });
-    }
-  }
-
-  return findings;
+function checkMissingHeaders(pages: CrawledPage[]): CrawlFinding[] {
+  const successPages = pages.filter(p => p.statusCode === 200);
+  if (successPages.length === 0) return [];
+  return SECURITY_HEADERS
+    .filter(header => successPages.every(p => !p.headers[header]))
+    .map(header => ({
+      url: '(all crawled pages)',
+      severity: (header === 'content-security-policy' || header === 'strict-transport-security' ? 'high' : 'medium') as CrawlFinding['severity'],
+      category: 'Security Headers',
+      title: `"${header}" not set on any crawled page`,
+      description: `None of the ${successPages.length} successfully crawled pages returned the "${header}" response header. Missing security headers leave users exposed to clickjacking, MIME-sniffing, and protocol downgrade attacks.`,
+      evidence: `Checked ${successPages.length} page(s) — header absent on all`,
+      remediation: `Apply security headers at the global middleware layer, not per-route. In Next.js configure them in next.config.js headers(); in Express use helmet() at the app level.`,
+      owasp: 'A05:2021 - Security Misconfiguration',
+    }));
 }
 
 function checkPageCsrf(page: CrawledPage): CrawlFinding[] {
@@ -65,8 +60,6 @@ function checkReflectedParams(page: CrawledPage): CrawlFinding[] {
     const u = new URL(page.finalUrl);
     for (const [name, value] of u.searchParams.entries()) {
       if (value.length < 4) continue;
-      // Only reflect on plain alphanumeric-ish values (no injected chars — passive only)
-      if (!/^[\w\s\-.,@]+$/.test(value)) continue;
       if (page.html.includes(value)) {
         findings.push({
           url: page.url,
@@ -132,8 +125,6 @@ const STACK_TRACE_PATTERNS: { label: string; re: RegExp }[] = [
 
 function checkErrorContent(page: CrawledPage): CrawlFinding[] {
   const findings: CrawlFinding[] = [];
-  // Only check error-like pages or short responses that might be error pages
-  if (page.statusCode < 400 && page.html.length > 50_000) return [];
 
   for (const { label, re } of STACK_TRACE_PATTERNS) {
     if (re.test(page.html)) {
@@ -172,13 +163,12 @@ function checkMixedContentDeep(page: CrawledPage): CrawlFinding[] {
 }
 
 function checkInsecureCookiesDeep(page: CrawledPage): CrawlFinding[] {
-  if (page.statusCode !== 200) return [];
   if (!page.headers['set-cookie']) return [];
   const cookieHeader = page.headers['set-cookie'];
   const cookieStr = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : cookieHeader;
 
   const insecure: string[] = [];
-  for (const part of cookieStr.split(',')) {
+  for (const part of cookieStr.split('\n')) {
     const nameMatch = part.match(/^\s*([^=]+)=/);
     const name = nameMatch?.[1]?.trim() ?? 'unnamed';
     if (!/;\s*secure\b/i.test(part)) insecure.push(`${name} (missing Secure)`);
@@ -196,6 +186,86 @@ function checkInsecureCookiesDeep(page: CrawledPage): CrawlFinding[] {
     evidence: insecure.slice(0, 3).join(', '),
     remediation: `Set Secure and HttpOnly flags on all session cookies. Add SameSite=Lax or SameSite=Strict.`,
     owasp: 'A02:2021 - Cryptographic Failures',
+  }];
+}
+
+function checkServerDisclosure(page: CrawledPage): CrawlFinding[] {
+  const findings: CrawlFinding[] = [];
+  const server = page.headers['server'];
+  const powered = page.headers['x-powered-by'];
+
+  if (server && /[0-9]/.test(server)) {
+    findings.push({
+      url: page.url,
+      severity: 'low',
+      category: 'Information Disclosure',
+      title: 'Server version disclosed in response header',
+      description: `The "Server" header reveals the web server software version (${server}), giving attackers precise version information to look up known CVEs.`,
+      evidence: `Server: ${server}`,
+      remediation: `Configure the server to suppress version information. In nginx: "server_tokens off;". In Apache: "ServerTokens Prod" + "ServerSignature Off".`,
+      owasp: 'A05:2021 - Security Misconfiguration',
+    });
+  }
+
+  if (powered) {
+    findings.push({
+      url: page.url,
+      severity: 'low',
+      category: 'Information Disclosure',
+      title: 'Technology stack exposed via X-Powered-By',
+      description: `The "X-Powered-By" header reveals the backend technology (${powered}), reducing the attacker's reconnaissance effort.`,
+      evidence: `X-Powered-By: ${powered}`,
+      remediation: `Remove the X-Powered-By header. In Express: "app.disable('x-powered-by')". In PHP: set "expose_php = Off" in php.ini.`,
+      owasp: 'A05:2021 - Security Misconfiguration',
+    });
+  }
+
+  return findings;
+}
+
+function checkPasswordAutocomplete(page: CrawledPage): CrawlFinding[] {
+  const pwRe = /<input[^>]+type=["']password["'][^>]*>/gi;
+  const matches = [...page.html.matchAll(pwRe)];
+  if (matches.length === 0) return [];
+
+  const vulnerable = matches.filter(m => !/autocomplete=["'](off|new-password|current-password)["']/i.test(m[0]));
+  if (vulnerable.length === 0) return [];
+
+  return [{
+    url: page.url,
+    severity: 'low',
+    category: 'Form Security',
+    title: 'Password field missing autocomplete attribute',
+    description: `${vulnerable.length} password field(s) on this page do not set autocomplete="off" or autocomplete="new-password". Browsers may cache credentials or autofill them in unexpected contexts.`,
+    evidence: vulnerable[0][0].substring(0, 120),
+    remediation: `Add autocomplete="new-password" on registration fields and autocomplete="current-password" on login fields. This gives the browser precise hints without disabling credential managers.`,
+    owasp: 'A07:2021 - Identification and Authentication Failures',
+  }];
+}
+
+function checkSensitiveHtmlComments(page: CrawledPage): CrawlFinding[] {
+  const commentRe = /<!--([\s\S]*?)-->/g;
+  const sensitiveRe = /password|passwd|secret|api.?key|token|credential|auth|private|todo.*(fix|hack|remove)|debug|console\.log/i;
+  const matches: string[] = [];
+
+  for (const m of page.html.matchAll(commentRe)) {
+    const body = m[1].trim();
+    if (body.length > 4 && sensitiveRe.test(body)) {
+      matches.push(body.substring(0, 100));
+    }
+  }
+
+  if (matches.length === 0) return [];
+
+  return [{
+    url: page.url,
+    severity: 'medium',
+    category: 'Information Disclosure',
+    title: 'Sensitive content in HTML comments',
+    description: `${matches.length} HTML comment(s) on this page appear to contain sensitive information such as credentials, API keys, debug notes, or internal TODOs. HTML comments are visible to any user who views the page source.`,
+    evidence: matches[0],
+    remediation: `Remove all sensitive information from HTML comments before deploying to production. Audit your templates and static HTML for leftover debug notes, credentials, and internal references.`,
+    owasp: 'A05:2021 - Security Misconfiguration',
   }];
 }
 
@@ -278,17 +348,10 @@ export function runCrawlerChecks(pages: CrawledPage[], startUrl: string): CrawlF
 
   const startOrigin = (() => { try { return new URL(startUrl).origin; } catch { return ''; } })();
 
-  // Determine baseline security headers from first successful page
-  const baseline = pages.find(p => p.statusCode === 200);
-  const baselineHeaders = new Set(
-    baseline ? SECURITY_HEADERS.filter(h => !!baseline.headers[h]) : []
-  );
-
   const findings: CrawlFinding[] = [];
 
   for (const page of pages) {
     findings.push(
-      ...checkPageHeaders(page, baselineHeaders),
       ...checkPageCsrf(page),
       ...checkReflectedParams(page),
       ...checkExposedPages(page),
@@ -296,11 +359,15 @@ export function runCrawlerChecks(pages: CrawledPage[], startUrl: string): CrawlF
       ...checkMixedContentDeep(page),
       ...checkInsecureCookiesDeep(page),
       ...checkWeakCorsDeep(page),
+      ...checkServerDisclosure(page),
+      ...checkPasswordAutocomplete(page),
+      ...checkSensitiveHtmlComments(page),
     );
   }
 
   // Aggregate checks
   findings.push(
+    ...checkMissingHeaders(pages),
     ...checkInconsistentHeaders(pages),
     ...checkExternalFormActions(pages, startOrigin),
   );

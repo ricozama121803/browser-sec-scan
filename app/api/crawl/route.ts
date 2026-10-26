@@ -65,12 +65,13 @@ export async function POST(req: Request): Promise<Response> {
           { startUrl: url, maxPages: cappedPages, maxDepth: cappedDepth },
           ac.signal
         )) {
-          send(event);
           if (event.type === 'page') pages.push(event.page);
           if (event.type === 'done') {
+            // Send findings BEFORE done so the client has them when onComplete fires
             const findings = runCrawlerChecks(pages, url);
             send({ type: 'findings', findings });
           }
+          send(event);
         }
       } catch (err) {
         send({ type: 'error', url, message: (err as Error).message });
